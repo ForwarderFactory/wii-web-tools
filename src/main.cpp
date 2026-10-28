@@ -570,7 +570,7 @@ get_banner_renderer_index(const netkit::http::server::async_request& req) {
                             video.addEventListener('click', () => {
                                 const link = document.createElement('a');
                                 link.href = item.download_mp4;
-                                link.download = item.filename || 'render.mp4';
+                                link.download = (item.filename || 'render') + '.mp4';
                                 document.body.appendChild(link);
                                 link.click();
                                 link.remove();
