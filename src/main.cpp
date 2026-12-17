@@ -10,11 +10,14 @@
 #include <mutex>
 #include <optional>
 #include <random>
+#include <spawn.h>
 #include <string>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <netkit/http/async_server.hpp>
 #include <netkit/body/async_file_body.hpp>
 #include <netkit/body/async_buffer_body.hpp>
@@ -30,6 +33,42 @@ constexpr std::size_t MAX_REQUEST_SIZE = 128000000;
 constexpr auto RENDER_TTL = std::chrono::hours(24 * 14); // 2 weeks
 constexpr auto CLEANUP_INTERVAL = std::chrono::hours(1);
 constexpr std::size_t MAX_RECENT_RENDERS = 24;
+
+extern char** environ;
+
+bool run_wbr(const std::filesystem::path& output_file,
+             const std::filesystem::path& output_video,
+             bool add_icon) {
+    std::vector<std::string> arguments = {
+        "wbr",
+        output_file.string(),
+        "-o",
+        output_video.string(),
+    };
+
+    if (add_icon) {
+        arguments.emplace_back("--icon");
+    }
+
+    std::vector<char*> argv;
+    argv.reserve(arguments.size() + 1);
+    for (auto& argument : arguments) {
+        argv.push_back(argument.data());
+    }
+    argv.push_back(nullptr);
+
+    pid_t pid = -1;
+    if (::posix_spawnp(&pid, "wbr", nullptr, nullptr, argv.data(), environ) != 0) {
+        return false;
+    }
+
+    int status = 0;
+    if (::waitpid(pid, &status, 0) == -1) {
+        return false;
+    }
+
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
 
 namespace sha256_impl {
     struct sha256_ctx {
@@ -1048,17 +1087,7 @@ save_and_start_render(netkit::http::utility::async_multipart_part& part, bool ad
     }
 
     std::thread([output_file, output_video, key, add_icon]() {
-        std::string cmd =
-            "wbr \"" +
-            output_file.string() +
-            "\" -o \"" +
-            output_video + "\"";
-
-        if (add_icon) {
-            cmd += " --icon";
-        }
-
-        std::system(cmd.c_str());
+        run_wbr(output_file, output_video, add_icon);
 
         {
             std::lock_guard<std::mutex> lock(banner_trackers_mutex);
@@ -1343,88 +1372,83 @@ check_banner_status(const netkit::http::server::async_request& req, std::optiona
     co_return resp;
 }
 
+netkit::http::server::async_response make_text_response(int status, std::string_view body) {
+    netkit::http::server::async_response resp;
+    resp.http_status = status;
+    resp.content_type = "text/plain";
+    resp.body = netkit::body::make_body<netkit::body::async_buffer_body>(std::string(body));
+    return resp;
+}
+
+netkit::io::task<netkit::http::server::async_response>
+handle_request(const netkit::http::server::async_request& req) {
+    std::cout << "Received request from: " << req.ip_address << "\n"
+              << "Endpoint: " << req.endpoint << "\n"
+              << "Method: " << req.method << "\n"
+              << "User-Agent: " << req.user_agent << "\n";
+
+    for (const auto& [name, value] : req.headers) {
+        std::cout << name << ": " << value << "\n";
+    }
+
+    std::string endpoint = req.endpoint;
+    if (!endpoint.empty() && endpoint.back() == '/') {
+        endpoint.pop_back();
+    }
+
+    std::size_t len = 0;
+    if (req.headers.contains("content-length")) {
+        const auto& value = req.headers.at("content-length");
+        auto [ptr, ec] = std::from_chars(value.data(), value.data() + value.size(), len);
+
+        if (ec != std::errc{} || ptr != value.data() + value.size()) {
+            co_return make_text_response(400, "400: Invalid Content-Length header");
+        }
+        if (len > MAX_REQUEST_SIZE) {
+            co_return make_text_response(413, "413: Payload too large");
+        }
+    }
+
+    if (endpoint.empty()) {
+        co_return co_await get_index(req);
+    }
+    if (endpoint == "/banner-renderer") {
+        co_return co_await get_banner_renderer_index(req);
+    }
+    if (endpoint == "/banner-renderer/style.css") {
+        co_return co_await get_banner_renderer_style(req);
+    }
+    if (endpoint == "/api/render-banner") {
+        co_return co_await get_render_banner(req);
+    }
+    if (endpoint == "/api/check_banner_status") {
+        if (!len && req.headers.contains("Connection") && req.headers.at("Connection") != "close") {
+            co_return make_text_response(400, "400: Invalid Content-Length header");
+        }
+        co_return co_await check_banner_status(req, len);
+    }
+    if (endpoint == "/api/recent") {
+        co_return co_await get_recent_renders(req);
+    }
+    if (endpoint.starts_with("/get")) {
+        co_return co_await get_banner_index(req);
+    }
+
+    co_return make_text_response(404, "404: Not found here. Oops.\n");
+}
+
 netkit::io::task<void> run_server(netkit::io::io_context& ctx) {
     netkit::http::server::async_server server(
-    ctx,
-    netkit::http::server::server_settings{
-        .port = PORT,
-        .enable_session = false,
-        .trust_x_forwarded_for = true,
-    },
-    [&](const netkit::http::server::async_request& req) -> netkit::io::task<netkit::http::server::async_response> {
-        std::cout << "Received request from: " << req.ip_address << "\n"
-                  << "Endpoint: " << req.endpoint << "\n"
-                  << "Method: " << req.method << "\n"
-                  << "User-Agent: " << req.user_agent << "\n";
-
-        auto endpoint = req.endpoint;
-
-        // trim trailing
-        if (endpoint.back() == '/') {
-            endpoint.pop_back();
-        }
-
-        std::size_t len = 0;
-
-        for (auto& it : req.headers) {
-            std::cout << it.first << ": " << it.second << "\n";
-        }
-
-        if (req.headers.contains("content-length")) {
-            const auto& value = req.headers.at("content-length");
-
-            auto [ptr, ec] = std::from_chars(
-                value.data(),
-                value.data() + value.size(),
-                len
-            );
-
-            if (ec != std::errc{} || ptr != value.data() + value.size()) {
-                netkit::http::server::async_response resp;
-                resp.http_status = 400;
-                resp.content_type = "text/plain";
-                resp.body = netkit::body::make_body<netkit::body::async_buffer_body>(std::string("400: Invalid Content-Length header"));
-                co_return resp;
-            }
-
-            if (len > MAX_REQUEST_SIZE) {
-                netkit::http::server::async_response resp;
-                resp.http_status = 413;
-                resp.content_type = "text/plain";
-                resp.body = netkit::body::make_body<netkit::body::async_buffer_body>(std::string("413: Payload too large"));
-                co_return resp;
-            }
-        }
-
-        if (endpoint.empty()) {
-            co_return co_await get_index(req);
-        } else if (endpoint == "/banner-renderer") {
-            co_return co_await get_banner_renderer_index(req);
-        } else if (endpoint == "/banner-renderer/style.css") {
-            co_return co_await get_banner_renderer_style(req);
-        } else if (endpoint == "/api/render-banner") {
-            co_return co_await get_render_banner(req);
-        } else if (endpoint == "/api/check_banner_status") {
-            if (!len && req.headers.contains("Connection") && req.headers.at("Connection") != "close") {
-                netkit::http::server::async_response resp;
-                resp.http_status = 400;
-                resp.content_type = "text/plain";
-                resp.body = netkit::body::make_body<netkit::body::async_buffer_body>(std::string("400: Invalid Content-Length header"));
-                co_return resp;
-            }
-            co_return co_await check_banner_status(req, len);
-        } else if (endpoint == "/api/recent") {
-            co_return co_await get_recent_renders(req);
-        } else if (endpoint.starts_with("/get")) {
-            co_return co_await get_banner_index(req);
-        }
-
-        netkit::http::server::async_response resp;
-        resp.http_status = 404;
-        resp.body = netkit::body::make_body<netkit::body::async_buffer_body>(std::string("404: Not found here. Oops.\n"));
-
-        co_return resp;
-    });
+        ctx,
+        netkit::http::server::server_settings{
+            .port = PORT,
+            .enable_session = false,
+            .trust_x_forwarded_for = true,
+        },
+        [&](const netkit::http::server::async_request& req)
+            -> netkit::io::task<netkit::http::server::async_response> {
+            co_return co_await handle_request(req);
+        });
 
     co_await server.run();
     co_return;
