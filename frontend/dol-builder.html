@@ -1,0 +1,90 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <title>Forwarder Builder</title>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <link rel="stylesheet" href="/index.css">
+</head>
+<body>
+<div class="container">
+    <h1>Forwarder Builder</h1>
+    <p>
+        With this tool, you can automatically build a .dol forwarder
+        that will forward to your desired location on the SD card or USB drive.
+    </p>
+
+    <form id="forwarder-form">
+        <label for="target-path">Target path</label>
+        <input
+                type="text"
+                id="target-path"
+                name="path"
+                placeholder="e.g. apps/homebrew/boot.dol"
+                required
+        >
+
+        <button type="submit" id="submit-button">
+            Create Forwarder
+        </button>
+    </form>
+
+    <div id="result" role="status" aria-live="polite"></div>
+</div>
+
+<script>
+    const form = document.getElementById("forwarder-form");
+    const input = document.getElementById("target-path");
+    const button = document.getElementById("submit-button");
+    const result = document.getElementById("result");
+
+    form.addEventListener("submit", async (event) => {
+        event.preventDefault();
+
+        const path = input.value.trim();
+
+        if (!path) {
+            result.textContent = "Please enter a target path.";
+            return;
+        }
+
+        button.disabled = true;
+        button.textContent = "Creating...";
+        result.textContent = "";
+
+        try {
+            const response = await fetch("/api/create_dol", {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json"
+                },
+                body: JSON.stringify({ path })
+            });
+
+            if (!response.ok) {
+                const error = await response.json();
+                throw new Error(error.error || "Failed to create forwarder.");
+            }
+
+            const blob = await response.blob();
+            const url = URL.createObjectURL(blob);
+
+            const download = document.createElement("a");
+            download.href = url;
+            download.download = "forwarder.dol";
+            download.click();
+
+            URL.revokeObjectURL(url);
+
+            result.textContent = "Forwarder downloaded successfully!";
+        } catch (error) {
+            result.textContent = error.message;
+        } finally {
+            button.disabled = false;
+            button.textContent = "Create Forwarder";
+        }
+    });
+</script>
+</body>
+</html>

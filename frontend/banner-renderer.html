@@ -1,0 +1,316 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <title>Wii Banner Renderer</title>
+    <meta charset="UTF-8">
+    <link rel="stylesheet" href="/index.css">
+</head>
+<body>
+<div class="container">
+    <h1>Wii Banner Renderer</h1>
+    <p>Render your Wii channels into playable video files in your browser.</p>
+    <p>You can select up to 5 .wad files at once.</p>
+    <form id="upload_form" method="POST" enctype="multipart/form-data">
+        <input type="file" id="wad_input" name="wad" accept=".wad" multiple required>
+
+        <div id="file_list"></div>
+
+        <button type="submit" id="submit_button" disabled>Render</button>
+    </form>
+    <div id="renders"></div>
+    <h2>Recently rendered</h2>
+    <div class="carousel">
+        <button type="button" class="carousel_btn carousel_left" aria-label="Scroll left">&#8249;</button>
+        <div id="recently_rendered" class="carousel_track"></div>
+        <button type="button" class="carousel_btn carousel_right" aria-label="Scroll right">&#8250;</button>
+    </div>
+    <h2>Having issues?</h2>
+    <p>Wii Banner Renderer is open source software, based on the work of the Wii Banner Player Project.</p>
+    <p>Report any issues with rendering <a href="https://github.com/ForwarderFactory/wii-banner-renderer">here</a> using the 'broken forwarder' label.</p>
+    <p>wii-web-tools (front- and backend, in other words this site) is also open source, see repository <a href="https://github.com/ForwarderFactory/wii-web-tools">here</a>.</p>
+    <h2>Credits</h2>
+    <ul>
+        <li>Wii Banner Player Project - original authors of most of the rendering logic</li>
+        <li>giantpune - improvements to the rendering</li>
+        <li>Dimok - improvements to the rendering</li>
+        <li>Jacob Nilsson - fork maintainer, rewrite, this site, server hosting</li>
+        <li>GitHub contributors - various things, usually things I can't be asked to do myself, very much appreciated</li>
+    </ul>
+</div>
+<script>
+    const MAX_FILES = 5;
+
+    const form = document.getElementById('upload_form');
+    const wad_input = document.getElementById('wad_input');
+    const file_list = document.getElementById('file_list');
+    const submit_button = document.getElementById('submit_button');
+    const renders = document.getElementById('renders');
+
+    let selected_files = [];
+
+    function build_file_list() {
+        file_list.innerHTML = '';
+        selected_files = [];
+
+        for (const file of wad_input.files) {
+            const row = document.createElement('div');
+            row.className = 'file_row';
+
+            const name = document.createElement('span');
+            name.className = 'file_name';
+            name.textContent = file.name;
+
+            const label = document.createElement('label');
+            const icon_checkbox = document.createElement('input');
+            icon_checkbox.type = 'checkbox';
+            label.appendChild(icon_checkbox);
+            label.appendChild(document.createTextNode(' Icon'));
+
+            const both_label = document.createElement('label');
+            const both_checkbox = document.createElement('input');
+            both_checkbox.type = 'checkbox';
+            both_label.appendChild(both_checkbox);
+            both_label.appendChild(document.createTextNode(' Render both icon & banner'));
+
+            both_checkbox.addEventListener('change', () => {
+                icon_checkbox.disabled = both_checkbox.checked;
+            });
+
+            const hidden_label = document.createElement('label');
+            const hidden_checkbox = document.createElement('input');
+            hidden_checkbox.type = 'checkbox';
+            hidden_label.appendChild(hidden_checkbox);
+            hidden_label.appendChild(document.createTextNode(' Hide from recently rendered'));
+
+            row.appendChild(name);
+            row.appendChild(label);
+            row.appendChild(both_label);
+            row.appendChild(hidden_label);
+            file_list.appendChild(row);
+
+            selected_files.push({ file, icon_checkbox, both_checkbox, hidden_checkbox });
+        }
+
+        submit_button.disabled = selected_files.length === 0;
+    }
+
+    wad_input.addEventListener('change', () => {
+        if (wad_input.files.length > MAX_FILES) {
+            alert(`Please select at most ${MAX_FILES} files.`);
+            wad_input.value = '';
+            build_file_list();
+            return;
+        }
+
+        build_file_list();
+    });
+
+    function create_render_card(name) {
+        const card = document.createElement('div');
+        card.className = 'render_card';
+
+        const title = document.createElement('p');
+        title.textContent = name;
+
+        const progress = document.createElement('div');
+        progress.className = 'progress_text';
+        progress.textContent = 'queued';
+
+        const video_container = document.createElement('div');
+        video_container.style.display = 'none';
+
+        const video_player = document.createElement('video');
+        video_player.controls = true;
+
+        const download_link = document.createElement('a');
+        download_link.textContent = 'Download video';
+
+        video_container.appendChild(video_player);
+        video_container.appendChild(document.createElement('br'));
+        video_container.appendChild(download_link);
+
+        card.appendChild(title);
+        card.appendChild(progress);
+        card.appendChild(video_container);
+        renders.appendChild(card);
+
+        return { progress, video_container, video_player, download_link };
+    }
+
+    function poll_render(render_id, ui) {
+        const interval = setInterval(async () => {
+            const res = await fetch("/api/check_banner_status", {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json"
+                },
+                body: JSON.stringify({
+                    id: render_id
+                })
+            });
+
+            const json = await res.json();
+
+            if (!json || !json.status) {
+                clearInterval(interval);
+                ui.progress.textContent = "failure. sorry :(";
+                ui.video_container.style.display = "none";
+                ui.video_player.style.display = "none";
+                return;
+            }
+
+            const status = json.status;
+
+            if (status === "finished") {
+                clearInterval(interval);
+                ui.progress.textContent = "finished :O";
+
+                ui.video_player.src = json.download_mp4;
+                ui.video_player.load();
+
+                ui.video_container.style.display = "block";
+                ui.download_link.href = json.download_mp4;
+            } else if (status === "processing") {
+                ui.progress.textContent = "working";
+            }
+
+            if (status === "error" || json.error) {
+                clearInterval(interval);
+                ui.progress.textContent = "failure. sorry :(";
+                ui.video_container.style.display = "none";
+                ui.video_player.style.display = "none";
+            }
+        }, 2500);
+    }
+
+    async function load_recently_rendered() {
+        const container = document.getElementById('recently_rendered');
+
+        try {
+            const res = await fetch('/api/recent');
+            const items = await res.json();
+
+            if (!Array.isArray(items) || items.length === 0) {
+                container.innerHTML = '<p>Nothing rendered yet.</p>';
+                return;
+            }
+
+            container.innerHTML = '';
+
+            for (const item of items) {
+                const card = document.createElement('div');
+                card.className = 'render_card';
+
+                const title = document.createElement('p');
+                title.textContent = item.filename || 'render';
+
+                const video = document.createElement('video');
+                video.src = item.download_mp4;
+                video.preload = 'metadata';
+
+                video.addEventListener('mouseenter', () => {
+                    video.play().catch(() => {});
+                });
+
+                video.addEventListener('mouseleave', () => {
+                    video.pause();
+                    video.currentTime = 0;
+                });
+
+                video.addEventListener('click', () => {
+                    const link = document.createElement('a');
+                    link.href = item.download_mp4;
+                    link.download = (item.filename || 'render') + '.mp4';
+                    document.body.appendChild(link);
+                    link.click();
+                    link.remove();
+                });
+
+                card.appendChild(title);
+                card.appendChild(video);
+                container.appendChild(card);
+            }
+        } catch (e) {
+            container.innerHTML = '<p>Could not load recent renders.</p>';
+        }
+    }
+
+    load_recently_rendered();
+
+    const recentlyRendered = document.getElementById('recently_rendered');
+
+    recentlyRendered.addEventListener('wheel', (e) => {
+        if (e.deltaY === 0) return;
+
+        e.preventDefault();
+        recentlyRendered.scrollLeft += e.deltaY;
+    }, { passive: false });
+
+    document.querySelector('.carousel_left').addEventListener('click', () => {
+        document.getElementById('recently_rendered').scrollBy({ left: -300, behavior: 'smooth' });
+    });
+
+    document.querySelector('.carousel_right').addEventListener('click', () => {
+        document.getElementById('recently_rendered').scrollBy({ left: 300, behavior: 'smooth' });
+    });
+
+    form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        renders.innerHTML = '';
+
+        if (selected_files.length === 0) {
+            return;
+        }
+
+        if (selected_files.length > MAX_FILES) {
+            alert(`Please select at most ${MAX_FILES} files.`);
+            return;
+        }
+
+        const jobs = [];
+        for (const { file, icon_checkbox, both_checkbox, hidden_checkbox } of selected_files) {
+            const hidden = hidden_checkbox.checked;
+
+            if (both_checkbox.checked) {
+                jobs.push({ file, icon: true, hidden, label: `${file.name} (icon)` });
+                jobs.push({ file, icon: false, hidden, label: `${file.name} (banner)` });
+            } else {
+                jobs.push({ file, icon: icon_checkbox.checked, hidden, label: file.name });
+            }
+        }
+
+        jobs.forEach(job => {
+            job.ui = create_render_card(job.label);
+            job.ui.progress.textContent = 'uploading file';
+        });
+
+        await Promise.all(jobs.map(async (job) => {
+            const form_data = new FormData();
+            form_data.append('icon', job.icon ? '1' : '0');
+            form_data.append('hidden', job.hidden ? '1' : '0');
+            form_data.append('wad', job.file, job.file.name);
+
+            try {
+                const res = await fetch('/api/render-banner', {
+                    method: 'POST',
+                    body: form_data
+                });
+
+                const data = await res.json();
+                const render_id = data.render_ids && data.render_ids[0];
+
+                if (!render_id) {
+                    job.ui.progress.textContent = 'failure. sorry :(';
+                    return;
+                }
+
+                poll_render(render_id, job.ui);
+            } catch (e) {
+                job.ui.progress.textContent = 'failure. sorry :(';
+            }
+        }));
+    });
+
+</script>
+</body>
+</html>
